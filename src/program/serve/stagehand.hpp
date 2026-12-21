@@ -137,11 +137,11 @@ void SessionRuntime::stagehand_poll() {
             require(slot<bs.size());
             set_active((int)slot);
             const auto n=(int64_t)s.live.ids.size();
-            require(n>0 && n<=o.max_context && s.live.state_a.size()==running_bytes_at(n));
+            require(n>0 && n<=o.max_context && running_state_fits(n, s.live.state_a.size()));
             for(auto& k:s.checkpoints) {
                 require(k.ids.size()<=s.live.ids.size() &&
                     std::equal(k.ids.begin(),k.ids.end(),s.live.ids.begin()) &&
-                    k.state_a.size()==running_bytes_at((int64_t)k.ids.size()));
+                    running_state_fits((int64_t)k.ids.size(), k.state_a.size()));
             }
             require(session().restore_cells(s.kv,n).ok());
             require(restore_running_from(s.live.state_a,n).ok());

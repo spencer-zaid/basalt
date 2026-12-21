@@ -116,18 +116,14 @@ private:
         using propagate_on_container_move_assignment = std::true_type;
         template <class U> struct rebind { using other = NoInit<U>; };
         NoInit() = default;
-        T* allocate(size_t n) {
-            return stagehand() ? static_cast<T*>(kv_alloc(n*sizeof(T))) : std::allocator<T>::allocate(n);
-        }
-        void deallocate(T* p,size_t n) {
-            if (stagehand()) kv_free(p,n*sizeof(T)); else std::allocator<T>::deallocate(p,n);
-        }
         template <class U> NoInit(const NoInit<U>&) noexcept {}
         T* allocate(size_t n) {
             if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
+            if (stagehand()) return static_cast<T*>(kv_alloc(n * sizeof(T)));
             return static_cast<T*>(basalt::platform::alloc_reclaimable(n * sizeof(T)));
         }
         void deallocate(T* p, size_t n) noexcept {
+            if (stagehand()) return kv_free(p, n * sizeof(T));
             basalt::platform::free_reclaimable(p, n * sizeof(T));
         }
         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }

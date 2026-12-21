@@ -11,6 +11,7 @@ inline bool stagehand() {
 }
 // Dedicated pages. Never unlock a neighbouring allocation or fill an unpinned range.
 inline void* kv_alloc(size_t n) {
+    if (n > size_t(-1) - 4095) throw std::bad_alloc();
     n = (n + 4095) & ~size_t(4095);
     void* p = ::operator new(n, std::align_val_t(4096));
     auto r = basalt::platform::lock_resident(p, n);
