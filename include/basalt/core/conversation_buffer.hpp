@@ -1,4 +1,5 @@
 #pragma once
+#include "stagehand_locked.hpp"
 
 #include "basalt/platform/memory.hpp"
 
@@ -111,6 +112,12 @@ private:
     struct NoInit : std::allocator<T> {
         template <class U> struct rebind { using other = NoInit<U>; };
         NoInit() = default;
+        T* allocate(size_t n) {
+            return stagehand() ? static_cast<T*>(kv_alloc(n*sizeof(T))) : std::allocator<T>::allocate(n);
+        }
+        void deallocate(T* p,size_t n) {
+            if (stagehand()) kv_free(p,n*sizeof(T)); else std::allocator<T>::deallocate(p,n);
+        }
         template <class U> NoInit(const NoInit<U>&) noexcept {}
         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }

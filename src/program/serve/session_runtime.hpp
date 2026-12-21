@@ -85,6 +85,7 @@ public:
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
     int64_t disk_min_tokens() const override { return sessions_[0]->disk_min_tokens(); }
+    void stagehand_poll() override;
     // session_park.cpp
     size_t spill_to_disk(bool at_exit, size_t limit) override;
     std::vector<std::pair<double, int>> idle_slots(int exclude_session, bool any) const;

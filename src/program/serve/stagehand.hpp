@@ -1,0 +1,156 @@
+// Private, same-build, single-GPU interchange. Host allocates and locks every
+// destination before publishing its name. Nothing is a file or a public route.
+#pragma once
+#include "session_runtime.hpp"
+#include <windows.h>
+#include <atomic>
+#include <stdexcept>
+namespace basalt::program::serve {
+namespace stagehand {
+using namespace basalt::core;
+inline void require(bool ok) { if (!ok) throw std::runtime_error("checkpoint refused"); }
+struct View {
+    HANDLE h{};
+    void* p{};
+    View(const char* name, size_t n, DWORD access) {
+        h = OpenFileMappingA(access,FALSE,name);
+        if (h) p = MapViewOfFile(h,access,0,0,n);
+    }
+    ~View(){ if(p) UnmapViewOfFile(p); if(h) CloseHandle(h); }
+};
+struct Control {
+    std::atomic<unsigned> phase;
+    unsigned count;
+    uint64_t bytes;
+    char name[80];
+};
+static_assert(sizeof(Control)==96);
+struct Codec {
+    unsigned char* base;
+    size_t cap, offset=0;
+    bool read=false;
+    void raw(void* p,size_t n) {
+        require(n<=cap-offset);
+        if (base && n) {
+            if(read) std::memcpy(p,base+offset,n);
+            else std::memcpy(base+offset,p,n);
+        }
+        offset+=n;
+    }
+    template<class T> void field(T& t) { raw(&t,sizeof(t)); }
+    template<class V> void vec(V& v) {
+        size_t n=v.size(); field(n);
+        require(n<=(cap-offset)/sizeof(*v.data()));
+        if(read) v.resize(n);
+        raw(v.data(),n*sizeof(*v.data()));
+    }
+    void checkpoint(ConversationCheckpoint& c) {
+        require(c.stage_parts.empty());
+        field(c.source); field(c.used); field(c.anchor);
+        vec(c.ids); vec(c.imgs);
+        vec(c.state_a); vec(c.state_b); vec(c.state_c); vec(c.state_d); vec(c.state_e);
+    }
+    void image(SavedConversation& s) {
+        require(s.stage_images.empty());
+        uint64_t magic=0x53484b5600000001ull; field(magic); require(magic==0x53484b5600000001ull);
+        field(s.geometry); field(s.layer_lo); field(s.layer_hi); field(s.cvec);
+        checkpoint(s.live);
+        size_t n=s.checkpoints.size(); field(n); require(n<=128);
+        if(read) s.checkpoints.resize(n);
+        for(auto& c:s.checkpoints) checkpoint(c);
+        n=s.kv.size(); field(n); require(n>0 && n<=256);
+        if(read) s.kv.resize(n);
+        for(auto& k:s.kv) {
+            field(k.format); field(k.cells); field(k.heads); field(k.head_dim);
+            field(k.page_size); field(k.pooled_rows); field(k.idx_dim); field(k.held_from);
+            for(auto b:{&k.k,&k.v,&k.k_scale,&k.v_scale,&k.pooled}) {
+                size_t len=b->size(); field(len); require(len<=cap-offset);
+                if(read) b->resize_for_overwrite(len);
+                require(b->visit(0,len,[&](uint8_t* p,size_t bytes,size_t){raw(p,bytes);return true;}));
+            }
+        }
+    }
+};
+inline void send(Control& ctl,SavedConversation& image) {
+    Codec sizing{nullptr,SIZE_MAX};
+    sizing.image(image);
+    ctl.bytes=sizing.offset;
+    ctl.phase.store(2);
+    for(int i=0;ctl.phase.load()==2 && i<30000;++i) Sleep(1);
+    require(ctl.phase.load()==3);
+    View dest(ctl.name,sizing.offset,FILE_MAP_WRITE);
+    require(dest.p!=nullptr);
+    Codec out{(unsigned char*)dest.p,sizing.offset};
+    out.image(image);
+    require(out.offset==sizing.offset);
+    ++ctl.count;
+}
+}
+
+void SessionRuntime::stagehand_poll() {
+    using namespace stagehand;
+    static View channel(std::getenv("STAGEHAND_KV_CHANNEL"),sizeof(Control),FILE_MAP_ALL_ACCESS);
+    auto* c=(Control*)channel.p;
+    if(!c) return;
+    unsigned op=c->phase.load();
+    if(op!=1 && op!=4 && op!=7) return;
+    int prev=active_slot();
+    try {
+        require(!disk.enabled() && conversations.has_value() && !batch_on());
+        finish_park_prefault(true);
+        ckd_finish();
+        if(op==1) {
+            c->count=0;
+            for(auto& x:conversations->retained()) send(*c,x);
+            auto save=[&](int i,auto& ids,auto& history,bool cv){
+                if(ids.empty()) return;
+                set_active(i);
+                SavedConversation image;
+                // The completed reply may contain private reasoning. Resume at
+                // its prompt checkpoint and feed only the next eligible suffix.
+                const ConvCheckpoint* end=nullptr;
+                for(auto& k:history) if(k.source==ConvCheckpoint::kTurnEnd &&
+                    (!end || k.ids.size()>end->ids.size())) end=&k;
+                require(end!=nullptr);
+                require(end->ids.size()<=ids.size() && std::equal(end->ids.begin(),end->ids.end(),ids.begin()));
+                image.live=*end;
+                image.cvec=cv;
+                for(auto& k:history) if(k.ids.size()<end->ids.size()) image.checkpoints.push_back(k);
+                require(session().save_cells(image.kv,(int64_t)end->ids.size()).ok());
+                send(*c,image);
+            };
+            if(live_ok && (bs.empty() || !bs.front().cached)) save(0,live,checks,cvec_cached);
+            for(size_t i=0;i<bs.size();++i) {
+                auto& b=bs[i]; require(!b.active && !b.partial);
+                if(b.cached) save((int)i,b.ids,b.checks,b.cvec);
+            }
+        } else if(op==4) {
+            View src(c->name,c->bytes,FILE_MAP_READ);
+            require(src.p!=nullptr);
+            Codec in{(unsigned char*)src.p,c->bytes,0,true};
+            SavedConversation s;
+            in.image(s); require(in.offset==c->bytes);
+            // Exercise the actual device importer before the host releases its
+            // last independent copy. Only use a spare slot on the new worker.
+            size_t slot=1;
+            while(slot<bs.size() && (bs[slot].cached || bs[slot].active || bs[slot].partial)) ++slot;
+            require(slot<bs.size());
+            set_active((int)slot);
+            const auto n=(int64_t)s.live.ids.size();
+            require(n>0 && n<=o.max_context && s.live.state_a.size()==running_bytes_at(n));
+            for(auto& k:s.checkpoints) {
+                require(k.ids.size()<=s.live.ids.size() &&
+                    std::equal(k.ids.begin(),k.ids.end(),s.live.ids.begin()) &&
+                    k.state_a.size()==running_bytes_at((int64_t)k.ids.size()));
+            }
+            require(session().restore_cells(s.kv,n).ok());
+            require(restore_running_from(s.live.state_a,n).ok());
+            require(session().set_history(s.live.ids.data(),n).ok());
+            session().kv_trim(0);
+            conversations->import_retained(std::move(s));
+        }
+        set_active(prev);
+        c->phase.store(5);
+    } catch(...) { set_active(prev); c->phase.store(6); }
+}
+}

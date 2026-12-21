@@ -68,6 +68,7 @@ struct PooledAlloc {
     template <class U>
     PooledAlloc(const PooledAlloc<U>&) noexcept {}
     T* allocate(size_t n) {
+        if (stagehand()) return static_cast<T*>(kv_alloc(n*sizeof(T)));
         const size_t bytes = n * sizeof(T);
         if (bytes >= kMinBytes) {
             Pool& p = pool();
@@ -112,6 +113,7 @@ struct PooledAlloc {
         return static_cast<T*>(::operator new(bytes));
     }
     void deallocate(T* ptr, size_t n) noexcept {
+        if (stagehand()) return kv_free(ptr,n*sizeof(T));
         size_t bytes = n * sizeof(T);
         if (bytes < kMinBytes) {
             ::operator delete(ptr);
@@ -154,6 +156,7 @@ struct PooledAlloc {
     /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
     /// driver refuses stays ordinary memory.
     static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr) {
+        if (stagehand()) return true;
         if (bytes < kMinBytes || count == 0) return true;
         std::vector<std::pair<void*, bool>> got;
         for (size_t i = 0; i < count; ++i) {
@@ -496,6 +499,16 @@ public:
         return held < budget_ ? budget_ - held : 0;
     }
     size_t size() const { return entries_.size(); }
+    auto& retained() { return entries_; }
+    void import_retained(SavedConversation&& image) {
+        const auto n=image.bytes();
+        image.from_slot=true;
+        image.parked_at=image.last_hit=conversation_monotonic_ns();
+        entries_.push_back(std::move(image));
+        bytes_+=n;
+        slot_bytes_+=n;
+        ++slot_count_;
+    }
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }

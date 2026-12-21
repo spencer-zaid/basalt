@@ -1,6 +1,7 @@
 // src/program/serve/session_park.cpp - the session server's idle conversations: which leave VRAM, and their way to the
 // disk tier.
 #include "park_due.hpp"
+#include "stagehand.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {

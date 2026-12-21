@@ -226,7 +226,8 @@ void Runtime::prefault_during_idle() {
 }
 
 int Runtime::next_idle_line(int ms) {
-    while (park_pool_active() && ms != 0) {
+    while ((basalt::core::stagehand() || park_pool_active()) && ms != 0) {
+        if (basalt::core::stagehand()) stagehand_poll();
         const int wait = ms < 0 ? 100 : std::min(100, ms);
         if (const int got = next_line_within(line, wait); got != 0) return got;
         (void) check_park_pool_ram();
