@@ -1,4 +1,5 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
+#include "basalt/core/parking.hpp"
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/on_device.hpp"
@@ -102,7 +103,7 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    if (base_) cudaFree(base_);
+    if (base_) core::parking::free_device(base_);
 }
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
@@ -154,7 +155,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
 void PromptPath::park() {
     if (!base_) return;
     cudaDeviceSynchronize();   // every chunk's stream has finished with them
-    cudaFree(base_);
+    core::parking::free_device(base_);
     base_ = nullptr;
 }
 
@@ -164,7 +165,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool has_stq = m_->pack().has_stq;
     Carve c;
     layout(c, m_->geo(), use_draft, has_stq);
-    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+    if (core::parking::allocate(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
         err = "out of memory for the prompt path's buffers";

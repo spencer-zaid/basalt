@@ -1,4 +1,5 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
+#include "basalt/core/parking.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
@@ -213,7 +214,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     layout_ = sg;
     segs_.assign(layout_.off.size(), 0);
     for (size_t i = 0; i < segs_.size(); ++i) {
-        segs_[i] = vmm::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
+        segs_[i] = parking::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
         if (segs_[i] == 0) {
             char buf[200];
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
@@ -231,7 +232,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 void ExpertCache::release_segmented() {
     if (base_ != nullptr) cudaDeviceSynchronize();
     for (size_t i = 0; i < segs_.size(); ++i)
-        if (segs_[i] != 0) vmm::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
+        if (segs_[i] != 0) parking::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
     if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
     segs_.clear();
     layout_ = Segments{};
@@ -306,7 +307,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
             }
     };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
-        if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
+        if (!parking::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
             err = "the driver refused to release an expert-cache segment";
             retire();
             return false;
@@ -328,7 +329,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
     while (mapped_segs_ < (int64_t) segs_.size() &&
            layout_.off[(size_t) mapped_segs_] + layout_.size[(size_t) mapped_segs_] <= want_bytes) {
         const size_t i = (size_t) mapped_segs_;
-        segs_[i] = vmm::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
+        segs_[i] = parking::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
         if (segs_[i] == 0) {
             (void) cudaGetLastError();
             err = "the driver has no VRAM for another expert-cache segment";
@@ -382,7 +383,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
-    } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
+    } else if (parking::allocate((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
         char buf[256];
         std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
@@ -454,7 +455,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        cudaFree(base_);
+        parking::free_device(base_);
         base_ = nullptr;
     }
     residency_.clear();

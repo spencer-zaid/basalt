@@ -1,6 +1,7 @@
 // Private, same-build, single-GPU interchange. Host allocates and locks every
 // destination before publishing its name. Nothing is a file or a public route.
 #pragma once
+#include "basalt/core/parking.hpp"
 #include "session_runtime.hpp"
 #include <windows.h>
 #include <atomic>
@@ -93,6 +94,34 @@ void SessionRuntime::stagehand_poll() {
     auto* c=(Control*)channel.p;
     if(!c) return;
     unsigned op=c->phase.load();
+    if (core::parking::enabled()) core::parking::idle();
+    // Park only after a successful save. Block the idle reader itself so
+    // HTTP work cannot reach CUDA while the address ranges are unbacked.
+    if (op == 8) {
+        const bool ok = core::parking::park([&](uint64_t bytes, uint64_t free, uint64_t before, uint64_t setup, uint64_t copy, uint64_t release) {
+            c->bytes = bytes;
+            // The name is unused after export. Publish only numeric diagnostics.
+            const uint64_t stats[] = {core::parking::host.capacity, before, setup, copy, release};
+            std::memcpy(c->name, stats, sizeof(stats));
+            c->count = unsigned(free >> 20);
+            c->phase.store(9);
+            while (c->phase.load() == 9) {
+                if (platform::available_memory() < (6ull << 30)) {
+                    c->phase.store(6);
+                    std::_Exit(75);
+                }
+                Sleep(50);
+            }
+            if (c->phase.load() != 10) std::_Exit(76);
+        });
+        if (!ok) {
+            std::lock_guard guard(core::parking::lock);
+            c->bytes = core::parking::footprint();
+            c->count = unsigned(platform::pinnable_memory() >> 20);
+        }
+        c->phase.store(ok ? 5 : 6);
+        return;
+    }
     if(op!=1 && op!=4 && op!=7) return;
     int prev=active_slot();
     try {
@@ -150,7 +179,9 @@ void SessionRuntime::stagehand_poll() {
             conversations->import_retained(std::move(s));
         }
         set_active(prev);
+        if (op == 1 && core::parking::enabled()) c->bytes = 0x5041524b;
         c->phase.store(5);
+        if (op == 7) core::parking::prepare();
     } catch(...) { set_active(prev); c->phase.store(6); }
 }
 }

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/parking.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
@@ -36,12 +37,29 @@ bool Session::experts_all_resident() const {
 }
 
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
+    if (b == 0 && core::parking::enabled()) {
+        core::parking::resident = [&e](core::parking::Sources& sources) {
+            if (!e.stages.empty() || e.peer.valid() || !e.xpeers.empty() ||
+                e.srcp != &e.src || !e.src.complement_ready()) return;
+            for (size_t i = 0; i < e.host_res.size(); ++i) {
+                const int slot = e.host_res[i];
+                if (slot < 0 || slot >= e.xcache.slots()) continue;
+                const int64_t layer = i / e.g.n_expert, expert = i % e.g.n_expert;
+                if (auto* data = e.src.resident_blob(layer, expert)) {
+                    auto addr = reinterpret_cast<uintptr_t>(e.xcache.device_slot(slot));
+                    const auto bytes = basalt::kernels::cpu::expert_layout().blob_size(layer, expert);
+                    sources.emplace(addr, core::parking::Source{data, (uint64_t)bytes});
+                }
+            }
+        };
+    }
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
         return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
     });
 }
 
 Session::~Session() {
+    if (b_ == 0 && core::parking::enabled()) core::parking::resident = {};
     if (bias_buffer_ != nullptr) {
         const basalt::core::OnDevice head(e_.hist_dev);
         cudaFree(bias_buffer_);

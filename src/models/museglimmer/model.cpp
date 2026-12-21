@@ -1,6 +1,7 @@
 // src/models/museglimmer/model.cpp - loads a Muse Glimmer pack: every weight to the main card as the release stores it, the
 // norms' BF16 weights made fp32 factors, the context sized from what the weights leave, the sessions' caches from the KV
 // pool.
+#include "basalt/core/parking.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
@@ -158,7 +159,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         if (s) cudaStreamDestroy(s);
     for (const auto& [d, p] : dev_) {
         const core::OnDevice on(d);
-        cudaFree(p);
+        core::parking::free_device(p);
     }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
@@ -166,7 +167,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
 void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     const core::OnDevice on(load_dev_);
     void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+    if (core::parking::allocate(&p, bytes) != cudaSuccess) return nullptr;
     dev_.push_back({load_dev_, p});
     return p;
 }

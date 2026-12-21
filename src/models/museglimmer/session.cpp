@@ -1,5 +1,6 @@
 // src/models/museglimmer/session.cpp - a Muse Glimmer session's setup: the forward scratch its sessions share, the session's
 // own buffers, and make_session.
+#include "basalt/core/parking.hpp"
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
 
@@ -7,7 +8,7 @@ namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
     if (draft_done) cudaEventDestroy(draft_done);
-    for (void* p : bufs) cudaFree(p);
+    for (void* p : bufs) core::parking::free_device(p);
 }
 
 namespace {
@@ -102,7 +103,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     bool ok = true;
     auto a = [&](size_t bytes) -> void* {
         void* p = nullptr;
-        if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 256)) != cudaSuccess) {
+        if (!ok || core::parking::allocate(&p, std::max<size_t>(bytes, 256)) != cudaSuccess) {
             ok = false;
             return nullptr;
         }
@@ -131,7 +132,7 @@ Session::~Session() {
     split_sync();
     graphs_.clear();
     split_graphs_.clear();
-    for (void* p : bufs_) cudaFree(p);
+    for (void* p : bufs_) core::parking::free_device(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
