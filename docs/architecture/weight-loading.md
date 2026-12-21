@@ -31,3 +31,22 @@ Elapsed seconds from process launch to each native log marker, in run order, lea
 The placement interval from announcement to host readiness averaged 7.587 s on A and 6.043 s on B. The first control spent several extra seconds before placement and the host memory budget varied. Those differences make whole-startup savings uncertain. READY precedes server warmup and conversation restoration.
 
 After READY each process received `GEN 32 temperature=0` followed by a space and 4,096 comma-separated token IDs given by `1000 + i % 200` starting at zero. The SHA-256 of the Python list representation of the 32 emitted token IDs was `d7e5a06b45848a06be8afe950d3b0b53fd95ee748c1d354f2bb8d9cfc03241aa` on every run. A Muse Glimmer Unbound NVFP4 control and candidate without the final two Qwen flags also agreed, digest `cbf0151c2a194e0aaad00fdbdd04625fff489b7bcf5d663af54a190a9965b940`. Muse reached READY in 7.706 and 8.140 seconds respectively. Its dense weights have no comparable expert duplication.
+
+### Muse vision startup
+
+Once the encoder's pinned buffer is allocated, the CPU reads and converts the vision tensors while the calling thread initializes streams, events and cuBLAS. The reader joins before stage returns, including on CUDA initialization failure. The payload is identical in size and lifetime. No vision work is postponed to the first request.
+
+On Windows with the RTX 5090 and Muse Glimmer Unbound NVFP4, lease 140 compared the serial implementation (A, revision 6377b5015) with the concurrent reader (B) in BAAB ABBA order. Use the Muse flags and 4,096-token synthetic request above. Immediately after READY, encode a 112 by 112 RGB PNG with channel bytes (3*x + channel + y) modulo 256 using ENC, then submit the text request. All eight embedding records had SHA-256 prefix 7d58cac9f3922dc9 and all eight token lists had prefix cbf0151c2a194e0a.
+
+| Trial | Planning to weight announcement (s) | Process to READY (s) |
+| --- | ---: | ---: |
+| B | 2.146 | 9.844 |
+| A | 2.962 | 8.030 |
+| A | 3.468 | 10.544 |
+| B | 1.994 | 6.795 |
+| A | 2.988 | 7.388 |
+| B | 1.644 | 5.897 |
+| B | 2.102 | 6.263 |
+| A | 2.224 | 6.011 |
+
+Planning averaged 2.91 seconds serial and 1.97 concurrent. Native READY averaged 7.99 and 7.20 seconds respectively. System contention varied. This comparison excludes HTTP launch, warmup, previous worker exit and conversation restore.
