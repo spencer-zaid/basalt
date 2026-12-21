@@ -7,6 +7,7 @@
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <cstdlib>
 #include <new>
 #include <system_error>
 
@@ -228,8 +229,9 @@ void Runtime::prefault_during_idle() {
 }
 
 int Runtime::next_idle_line(int ms) {
-    while ((basalt::core::stagehand() || park_pool_active()) && ms != 0) {
-        if (basalt::core::stagehand()) stagehand_poll();
+    static const bool managed = std::getenv("STAGEHAND_KV_CHANNEL") != nullptr;
+    while ((managed || park_pool_active()) && ms != 0) {
+        if (managed) stagehand_poll();
         const int wait = ms < 0 ? 100 : std::min(100, ms);
         if (const int got = next_line_within(line, wait); got != 0) return got;
         (void) check_park_pool_ram();

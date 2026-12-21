@@ -38,19 +38,6 @@ inline uint64_t conversation_monotonic_ns() {
     return (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
 }
 
-/// Locks a range of host memory against the OS paging it out, and releases it.  `lock` answers with the bytes it
-/// really locked - fewer than asked when the OS refused part of the range, whose rest then stays ordinary memory -
-/// and `unlock` gives back what `lock` was handed for the same range.  Supplied by the code that owns the OS call,
-/// as `HostPin` is of the GPU runtime's.
-struct HostRangeLock {
-    size_t (*lock)(const void* p, size_t bytes);
-    void (*unlock)(const void* p, size_t bytes);
-};
-
-/// The `HostRangeLock` of the OS page lock (`mlock` on Linux, the working-set minimum plus `VirtualLock` on
-/// Windows), through the platform helper: a range the OS refuses is ordinary memory, not an error.
-extern const HostRangeLock kMlockRange;
-
 /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
 /// are handed out again without being zeroed: a fresh block of this size costs more in page faults and zero-fill
 /// than the device copy into it, and a checkpoint is saved on the request path.  A server reserves the blocks its
@@ -64,12 +51,12 @@ struct PooledAlloc {
     using value_type = T;
     static constexpr size_t kMinBytes = size_t(1) << 20;   // smaller blocks are not worth pooling
     static constexpr size_t kMaxBlocks = 4;                // blocks kept beyond the reserved ones; the rest are freed
-    static constexpr size_t kAlign = 4096;                 // large blocks start on a page: a lock covers only them
+    static constexpr size_t kAlign = conversation_storage::alignment;                 // large blocks start on a page: a lock covers only them
     PooledAlloc() = default;
     template <class U>
     PooledAlloc(const PooledAlloc<U>&) noexcept {}
     T* allocate(size_t n) {
-        if (stagehand()) return static_cast<T*>(kv_alloc(n*sizeof(T)));
+        if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
         const size_t bytes = n * sizeof(T);
         if (bytes >= kMinBytes) {
             Pool& p = pool();
@@ -109,15 +96,14 @@ struct PooledAlloc {
                 p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) at);
                 return r;
             }
-            return static_cast<T*>(::operator new(bytes, std::align_val_t(kAlign)));
+            return static_cast<T*>(conversation_storage::allocate(bytes, true));
         }
-        return static_cast<T*>(::operator new(bytes));
+        return static_cast<T*>(conversation_storage::allocate(bytes));
     }
     void deallocate(T* ptr, size_t n) noexcept {
-        if (stagehand()) return kv_free(ptr,n*sizeof(T));
         size_t bytes = n * sizeof(T);
         if (bytes < kMinBytes) {
-            ::operator delete(ptr);
+            conversation_storage::free(ptr, bytes);
             return;
         }
         Pool& p = pool();
@@ -146,7 +132,7 @@ struct PooledAlloc {
             p.blocks.push_back({ptr, bytes});
             return;
         }
-        drop(p, ptr);
+        drop(p, ptr, bytes);
     }
     template <class U>
     void construct(U* p) noexcept { ::new (static_cast<void*>(p)) U; }   // resize leaves new bytes as they are
@@ -155,17 +141,18 @@ struct PooledAlloc {
     // arguments by placement new itself.
     /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
     /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
-    /// driver refuses stays ordinary memory.
+    /// driver refuses keeps its existing OS residency policy.
     static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr) {
-        if (stagehand()) return true;
         if (bytes < kMinBytes || count == 0) return true;
         std::vector<std::pair<void*, bool>> got;
         for (size_t i = 0; i < count; ++i) {
-            void* b = ::operator new(bytes, std::align_val_t(kAlign), std::nothrow);
-            if (b == nullptr) {
+            void* b;
+            try {
+                b = conversation_storage::allocate(bytes, true);
+            } catch (const std::bad_alloc&) {
                 for (auto& x : got) {
                     if (x.second) pin->unpin(x.first);
-                    ::operator delete(x.first, std::align_val_t(kAlign));
+                    conversation_storage::free(x.first, bytes, true);
                 }
                 return false;
             }
@@ -193,7 +180,7 @@ struct PooledAlloc {
         for (size_t i = p.blocks.size(); i-- > 0;) {
             if (in(p.reserved, p.blocks[i].ptr)) continue;
             n += p.blocks[i].bytes;
-            drop(p, p.blocks[i].ptr);
+            drop(p, p.blocks[i].ptr, p.blocks[i].bytes);
             p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) i);
         }
         return n;
@@ -242,13 +229,13 @@ private:
     static size_t bytes_of(size_t b) { return b; }
     static size_t bytes_of(const std::pair<const HostPin*, size_t>& v) { return v.second; }
     static bool locked_at(const Pool& p, const void* ptr) { return in(p.locked, ptr) != nullptr; }
-    static void drop(Pool& p, void* ptr) {
+    static void drop(Pool& p, void* ptr, size_t bytes) {
         if (auto it = p.locked.find(ptr); it != p.locked.end()) {
             it->second.first->unpin(ptr);
             p.locked_total -= it->second.second;
             p.locked.erase(it);
         }
-        ::operator delete(ptr, std::align_val_t(kAlign));
+        conversation_storage::free(ptr, bytes, true);
     }
     static Pool& pool() {
         static Pool* p = new Pool;   // never destroyed: checkpoints may outlive static destruction
@@ -501,15 +488,6 @@ public:
     }
     size_t size() const { return entries_.size(); }
     auto& retained() { return entries_; }
-    void import_retained(SavedConversation&& image) {
-        const auto n=image.bytes();
-        image.from_slot=true;
-        image.parked_at=image.last_hit=conversation_monotonic_ns();
-        entries_.push_back(std::move(image));
-        bytes_+=n;
-        slot_bytes_+=n;
-        ++slot_count_;
-    }
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
@@ -788,6 +766,18 @@ public:
             if (evict_oldest(true, recycle_limit)) continue;
             break;
         }
+        return insert_slot(std::move(image), n);
+    }
+
+    // An externally admitted restore must not evict or supersede another member of its set.
+    LockFigures import_retained(SavedConversation&& image) {
+        const size_t bytes = image.bytes();
+        return insert_slot(std::move(image), bytes);
+    }
+
+private:
+    LockFigures insert_slot(SavedConversation&& image, size_t n) {
+        image.from_slot = true;
         image.parked_at = image.last_hit = conversation_monotonic_ns();
         entries_.push_back(std::move(image));
         bytes_ += n;
@@ -796,6 +786,7 @@ public:
         return lock_image(entries_.back(), true);
     }
 
+public:
     /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
     /// and the cache does not: shed the oldest parked conversations, the
     /// budgeted ones first and then the idle slots' (a shared KV pool parks

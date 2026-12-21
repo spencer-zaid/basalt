@@ -39,7 +39,7 @@ void unlock_range(const void* p, size_t bytes) {
 const HostRangeLock kMlockRange = {lock_range, unlock_range};
 
 void ConversationCache::enable_default_lock() {
-    if (!enabled()) return;   // no tier, nothing to hold
+    if (required_conversation_lock || !enabled()) return;   // no tier, nothing to hold
     // Read what the machine will spare for every park rather than once here. A cache built while the box is at its
     // most crowded - an engine starting beside the one it replaces - would otherwise keep the tier pageable for the
     // rest of the run, which is the exact failure this lock exists to stop. An unknown reading asks for the tier in

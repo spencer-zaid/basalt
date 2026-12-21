@@ -3,6 +3,40 @@
 using namespace conversation_cache_test;
 
 int run_conversation_cache_test() {
+    {   // Run before any pool reservations so every backing block starts with the same policy.
+        using Pool = CheckpointBytes::allocator_type;
+        constexpr size_t big = 1 << 20;
+        required_conversation_lock = &kHalfLock;
+        bool refused = false;
+        try { ConversationBuffer partial; partial.resize(8192); }
+        catch (const std::bad_alloc&) { refused = true; }
+        check(refused && g_locked == 0 && g_unlocked > 0, "a short segment lock releases its prefix and refuses storage");
+        check(!Pool::reserve(big, 2) && Pool::reserved_bytes() == 0 && g_locked == 0,
+              "a short checkpoint lock cannot publish a reservation");
+        required_conversation_lock = &kFakeLock;
+        {
+            ConversationBuffer tail;
+            tail.resize(37);
+            CheckpointBytes small(73), large(big);
+            check(g_locked >= big + 110, "small and large checkpoint payloads and segment tails require locks");
+        }
+        check(g_locked == big, "a pooled backing block stays locked during reuse");
+        { CheckpointBytes reused(big); check(g_locked == big, "reuse does not acquire a second lock"); }
+        check(Pool::release_pooled() == big && g_locked == 0, "pool release unlocks the backing block once");
+        required_conversation_lock = nullptr;
+        g_unlocked = 0;
+    }
+    {
+        ConversationCache cache(0, 0);
+        auto first = image({1, 2}), second = image({1, 2, 3});
+        const size_t bytes = first.bytes() + second.bytes();
+        cache.import_retained(std::move(first));
+        cache.import_retained(std::move(second));
+        check(cache.size() == 2 && cache.slot_size() == 2 && cache.slot_bytes() == bytes && cache.bytes() == bytes,
+              "restoring a set accounts for both slots even when one prefix extends the other");
+        auto taken = cache.take(0);
+        check(taken.from_slot && cache.slot_bytes() == bytes - taken.bytes(), "restored slots leave by normal accounting");
+    }
     {
         constexpr size_t tail = 8192, cap = 4 * tail;
         ConversationCache cache(cap, 4);

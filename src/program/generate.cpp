@@ -8,7 +8,10 @@
 
 #include "basalt/core/start_refusal.hpp"
 #include "generate/run.hpp"
+#include "basalt/core/conversation_buffer.hpp"
+#include <cstdlib>
 
 int main(int argc, char** argv) {
+    if (std::getenv("STAGEHAND_KV_CHANNEL")) basalt::core::required_conversation_lock = &basalt::core::kMlockRange;
     return basalt::core::start_exit_code(basalt::program::generate::run(argc, argv));
 }

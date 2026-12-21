@@ -1,5 +1,4 @@
 #pragma once
-#include "stagehand_locked.hpp"
 
 #include "basalt/platform/memory.hpp"
 
@@ -14,6 +13,73 @@
 #include <vector>
 
 namespace basalt::core {
+
+/// Locks a range of host memory against the OS paging it out, and releases it.  `lock` answers with the bytes it
+/// really locked - fewer than asked when the OS refused part of the range, whose rest then stays ordinary memory -
+/// and `unlock` gives back what `lock` was handed for the same range.  Supplied by the code that owns the OS call,
+/// as `HostPin` is of the GPU runtime's.
+struct HostRangeLock {
+    size_t (*lock)(const void* p, size_t bytes);
+    void (*unlock)(const void* p, size_t bytes);
+};
+
+/// The `HostRangeLock` of the OS page lock (`mlock` on Linux, the working-set minimum plus `VirtualLock` on
+/// Windows), through the platform helper: a range the OS refuses is ordinary memory, not an error.
+extern const HostRangeLock kMlockRange;
+
+// Set once before the first allocation. A required lock covers the entire lifetime of
+// each backing allocation, including idle blocks in the checkpoint pool.
+inline const HostRangeLock* required_conversation_lock = nullptr;
+
+namespace conversation_storage {
+constexpr size_t alignment = 4096;
+inline void release(void* p, size_t bytes, bool aligned, size_t locked) noexcept {
+    if (locked) required_conversation_lock->unlock(p, locked);
+    if (aligned) ::operator delete(p, std::align_val_t(alignment));
+    else platform::free_reclaimable(p, bytes);
+}
+
+inline bool needs_alignment(size_t bytes, bool pool) {
+    if (pool) return true;
+    if (!required_conversation_lock) return false;
+#if defined(_WIN32)
+    // Large Windows segments already have dedicated pages from VirtualAlloc.
+    if (bytes >= platform::kReclaimableAllocThreshold) return false;
+#endif
+    return true;
+}
+
+inline void* allocate(size_t bytes, bool pool = false) {
+    const bool aligned = needs_alignment(bytes, pool);
+    if (aligned && required_conversation_lock) {
+        if (bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
+        bytes = (bytes + alignment - 1) & ~(alignment - 1);
+    }
+    void* p = aligned ? ::operator new(bytes, std::align_val_t(alignment)) : platform::alloc_reclaimable(bytes);
+    if (required_conversation_lock && bytes) {
+        size_t locked = 0;
+        try {
+            locked = required_conversation_lock->lock(p, bytes);
+            if (locked != bytes) throw std::bad_alloc();
+        } catch (...) {
+            release(p, bytes, aligned, locked);
+            throw;
+        }
+    }
+    return p;
+}
+
+inline void free(void* p, size_t bytes, bool pool = false) noexcept {
+    const bool aligned = needs_alignment(bytes, pool);
+    if (required_conversation_lock) {
+        if (aligned) bytes = (bytes + alignment - 1) & ~(alignment - 1);
+        // Retire the payload before unlock. Keep the wipe observable even when free follows.
+        static auto volatile wipe = &std::memset;
+        if (bytes) wipe(p, 0, bytes);
+    }
+    release(p, bytes, aligned, required_conversation_lock ? bytes : 0);
+}
+}  // namespace conversation_storage
 
 class ConversationSegmentPool;
 
@@ -119,12 +185,10 @@ private:
         template <class U> NoInit(const NoInit<U>&) noexcept {}
         T* allocate(size_t n) {
             if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
-            if (stagehand()) return static_cast<T*>(kv_alloc(n * sizeof(T)));
-            return static_cast<T*>(basalt::platform::alloc_reclaimable(n * sizeof(T)));
+            return static_cast<T*>(conversation_storage::allocate(n * sizeof(T)));
         }
         void deallocate(T* p, size_t n) noexcept {
-            if (stagehand()) return kv_free(p, n * sizeof(T));
-            basalt::platform::free_reclaimable(p, n * sizeof(T));
+            conversation_storage::free(p, n * sizeof(T));
         }
         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
