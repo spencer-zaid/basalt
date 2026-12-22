@@ -5,6 +5,7 @@
 #pragma once
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <chrono>
@@ -118,13 +119,18 @@ struct Plan {
                     at = limit;
                 }
             };
-            for (auto it = sources.lower_bound(at); it != sources.end() && it->first < end; ++it) {
+            // An elastic cache maps segments smaller than a few blobs. Take the
+            // part of each source inside this range, including one that began
+            // in the range before it. Every range is mapped before any copy.
+            auto it = sources.upper_bound(at);
+            if (it != sources.begin()) --it;
+            for (; it != sources.end() && it->first < end; ++it) {
                 const auto& [addr, src] = *it;
-                // A blob crossing a segment boundary takes the normal copy.
-                if (addr < at || src.bytes > end - addr) continue;
-                save(addr);
-                copies.push_back({reinterpret_cast<uint8_t*>(addr), src.data, src.bytes});
-                at += src.bytes;
+                const auto from = std::max(at, addr), to = std::min<uintptr_t>(end, addr + src.bytes);
+                if (from >= to) continue;
+                save(from);
+                copies.push_back({reinterpret_cast<uint8_t*>(from), src.data + (from - addr), to - from});
+                at = to;
             }
             save(end);
         }
@@ -144,7 +150,7 @@ inline uint64_t requested() {
     std::lock_guard guard(lock);
     if (footprint() < 12 * GiB) return 0;
     const auto n = Plan().needed;
-    return n && resident ? std::min(footprint(), n + GiB) : n;
+    return resident ? std::min(footprint(), n + GiB) : n;
 }
 inline void prepare(uint64_t limit = UINT64_MAX) {
     if (!enabled() || pending.valid() || host.data) return;
