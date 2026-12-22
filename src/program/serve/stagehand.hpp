@@ -26,6 +26,13 @@ struct Control {
     char name[80];
 };
 static_assert(sizeof(Control)==96);
+// Only the versioned host maps this suffix. The first 96 bytes and KV
+// phases stay compatible with hosts that do not negotiate a RAM budget.
+struct Managed {
+    Control kv;
+    std::atomic<uint64_t> requested, held, budget, preparing;
+};
+static_assert(sizeof(Managed) == 128 && std::atomic<uint64_t>::is_always_lock_free);
 struct Codec {
     unsigned char* base;
     size_t cap, offset=0;
@@ -90,11 +97,32 @@ inline void send(Control& ctl,SavedConversation& image) {
 
 void SessionRuntime::stagehand_poll() {
     using namespace stagehand;
-    static View channel(std::getenv("STAGEHAND_KV_CHANNEL"),sizeof(Control),FILE_MAP_ALL_ACCESS);
+    static const bool managed = std::getenv("STAGEHAND_RESIDENCY_V1") && core::parking::enabled();
+    static View channel(std::getenv("STAGEHAND_KV_CHANNEL"), managed ? sizeof(Managed) : sizeof(Control), FILE_MAP_ALL_ACCESS);
     auto* c=(Control*)channel.p;
     if(!c) return;
     unsigned op=c->phase.load();
-    if (core::parking::enabled()) core::parking::idle();
+    auto* policy = managed ? static_cast<Managed*>(channel.p) : nullptr;
+    const auto budget = policy ? policy->budget.load() : UINT64_MAX;
+    if (core::parking::enabled()) core::parking::idle(budget);
+    if (policy) {
+        using namespace core::parking;
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point retry;
+        // Publish a finished buffer before clearing its mark. The host would
+        // otherwise see the memory gone and withdraw the grant it came from.
+        policy->held.store(host.capacity);
+        if (!pending.valid()) policy->preparing.store(0);
+        // A grant can arrive after startup or return after a pressure event.
+        // Only prepare from idle, never in a save or while the model is asleep.
+        if (!budget) retry = {};
+        if (op == 5 && budget && !host.data && !pending.valid() && Clock::now() >= retry) {
+            retry = Clock::now() + std::chrono::seconds(30);
+            policy->preparing.store(budget);
+            prepare(budget);
+            if (!pending.valid()) policy->preparing.store(0);
+        }
+    }
     // Park only after a successful save. Block the idle reader itself so
     // HTTP work cannot reach CUDA while the address ranges are unbacked.
     if (op == 8) {
@@ -104,6 +132,7 @@ void SessionRuntime::stagehand_poll() {
             const uint64_t stats[] = {core::parking::host.capacity, before, setup, copy, release};
             std::memcpy(c->name, stats, sizeof(stats));
             c->count = unsigned(free >> 20);
+            if (policy) policy->held.store(core::parking::host.capacity);
             c->phase.store(9);
             while (c->phase.load() == 9) {
                 if (platform::available_memory() < (6ull << 30)) {
@@ -113,7 +142,7 @@ void SessionRuntime::stagehand_poll() {
                 Sleep(50);
             }
             if (c->phase.load() != 10) std::_Exit(76);
-        });
+        }, budget);
         if (!ok) {
             std::lock_guard guard(core::parking::lock);
             c->bytes = core::parking::footprint();
@@ -180,8 +209,9 @@ void SessionRuntime::stagehand_poll() {
         }
         set_active(prev);
         if (op == 1 && core::parking::enabled()) c->bytes = 0x5041524b;
+        if (policy && (op == 7 || op == 1)) policy->requested.store(core::parking::requested());
         c->phase.store(5);
-        if (op == 7) core::parking::prepare();
+        if (!policy && op == 7) core::parking::prepare();
     } catch(...) { set_active(prev); c->phase.store(6); }
 }
 }

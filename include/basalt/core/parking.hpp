@@ -140,7 +140,13 @@ inline Buffer pin(uint64_t total) {
 }
 // Only the idle reader accesses host and pending. The allocation task gets
 // just the size, never the model, control channel or device pointers.
-inline void prepare() {
+inline uint64_t requested() {
+    std::lock_guard guard(lock);
+    if (footprint() < 12 * GiB) return 0;
+    const auto n = Plan().needed;
+    return n && resident ? std::min(footprint(), n + GiB) : n;
+}
+inline void prepare(uint64_t limit = UINT64_MAX) {
     if (!enabled() || pending.valid() || host.data) return;
     std::lock_guard guard(lock);
     if (footprint() < 12 * GiB) return;
@@ -149,7 +155,7 @@ inline void prepare() {
     // twin after the first real prompt. Never spend the admission margin.
     if (n && resident && platform::pinnable_memory() >= n + 13 * GiB)
         n = std::min(footprint(), n + GiB);
-    if (!n || platform::pinnable_memory() < n + 12 * GiB) return;
+    if (!n || n > limit || platform::pinnable_memory() < n + 12 * GiB) return;
     try { pending = std::async(std::launch::async, pin, n); }
     catch (const std::system_error&) {}  // optional optimization
 }
@@ -157,17 +163,17 @@ inline void discard() {
     if (host.data) cudaFreeHost(host.data);
     host = {};
 }
-inline void idle() {
+inline void idle(uint64_t limit = UINT64_MAX) {
     if (pending.valid() && pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
         host = pending.get();
-    if (host.data && platform::available_memory() < 12 * GiB) discard();
+    if (host.data && (host.capacity > limit || platform::available_memory() < 12 * GiB)) discard();
 }
 
 // Called only at the managed idle barrier. No request can observe missing
 // mappings. After the first unmap a failure must retire the entire worker.
 // Its independently committed checkpoint is still owned by the host.
 template<class Wait>
-bool park(Wait wait) {
+bool park(Wait wait, uint64_t limit = UINT64_MAX) {
     if (!enabled()) return false;
     std::lock_guard guard(lock);
     using Clock = std::chrono::steady_clock;
@@ -178,6 +184,7 @@ bool park(Wait wait) {
     if (total < 12 * GiB || platform::available_memory() < 12 * GiB) return false;
     const auto before = host.capacity;
     const Plan plan;
+    if (!limit || plan.needed > limit) return false;
     if (host.capacity < plan.needed) {
         discard();
         host = pin(plan.needed);
