@@ -66,6 +66,7 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    if (!core::session_host_back(ss, pos0 + n, err)) return false;
     if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
         err = "tensor mode: prefill link is aborted and must be recovered before reuse";
         return false;

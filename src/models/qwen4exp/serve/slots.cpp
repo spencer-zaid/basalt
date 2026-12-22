@@ -145,6 +145,12 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
     trims_due_apply();
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
+    {   // a streamed slot's K/V in pinned RAM
+        std::string he;
+        bool ram = false;
+        basalt::core::SessionState& u = stage_state((size_t) 0, b);
+        if (!basalt::core::session_host_back(u, cells_needed(u, positions), he, &ram)) return {ram ? Status::Refused : Status::Error, he};
+    }
     if (kv_floor <= 0) return {};
     const int n_sides = (int) stages.size() + 1;   // side 0 is CUDA0, k >= 1 the stages
     if (stages.empty()) {   // one card: no side to agree with, so no vectors unless a grow is due
@@ -199,7 +205,10 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
-    if (kv_floor <= 0) return;
+    // RAM of a streamed slot is only given back once a conversation left or shrank by kKvGrowCells: it waits for the GPU
+    const int64_t host_keep = positions <= 0 ? 0 : positions + kKvGrowCells;
+    const bool host_spare = basalt::core::session_host_spare(stage_state((size_t) 0, b), host_keep) > 0;
+    if (kv_floor <= 0 && !host_spare) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
     // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
     // cells go back to the expert cache then instead of staying backed for a conversation the slot no longer holds.
@@ -211,6 +220,12 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
         return;
     }
     if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
+    if (host_spare) {
+        e.clear();
+        if (!kv_drain(e) || !basalt::core::session_host_trim(stage_state((size_t) 0, b), host_keep, e))
+            basalt::log::warn("basalt serve", "slot %d keeps its RAM: %s", b, e.c_str());
+    }
+    if (kv_floor <= 0) return;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);

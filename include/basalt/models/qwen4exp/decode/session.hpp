@@ -121,6 +121,14 @@ void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);
 /// kernels' registered angle table), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
 
+/// The pinned RAM of a session's streamed K/V (qsa_set_kv_host_grow); nothing to do for any other session.
+/// `session_host_back` backs cells [0, cells), refusing while the system is short of RAM (`short_of_ram`): everything that
+/// writes cells calls it first. `session_host_spare` is what `session_host_trim` would give back past `cells`; the caller of
+/// the trim has made sure no work uses it.
+bool session_host_back(SessionState& s, int64_t cells, std::string& err, bool* short_of_ram = nullptr);
+uint64_t session_host_spare(const SessionState& s, int64_t cells);
+bool session_host_trim(SessionState& s, int64_t cells, std::string& err);
+
 /// The elastic KV of a session's QSA layers (qsa_set_kv_elastic).  `session_kv_cells`: the cells every layer has
 /// backed (-1: not elastic, every cell is).  `session_kv_grow_bytes`: the VRAM backing `cells` would add.  `map`
 /// backs at least `cells` cells in every layer (zeroed); `unmap` gives back what lies past `cells`.

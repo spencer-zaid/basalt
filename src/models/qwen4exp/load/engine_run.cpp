@@ -321,6 +321,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
+    {   // a server's slots take the streamed K/V's RAM as their conversations grow (one card: the splits copy whole states)
+        int cards = 0;
+        if (cudaGetDeviceCount(&cards) != cudaSuccess) (void) cudaGetLastError();
+        basalt::core::qsa_set_kv_host_grow(o.serve && cards == 1 && o.kv_disk.empty());
+    }
     struct KvDiskDirGuard {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
     } kv_disk_dir_guard;

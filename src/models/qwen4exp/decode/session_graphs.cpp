@@ -129,6 +129,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
+    if (!session_host_back(s, pos + 1, err)) return false;
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -147,6 +148,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
         err = "session_replay_full: not captured with post graphs";
         return false;
     }
+    if (!session_host_back(s, pos + 1, err)) return false;
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {

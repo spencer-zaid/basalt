@@ -183,6 +183,29 @@ void free_host(uint8_t* ptr, uint64_t mapped) {
     fns().address_free(p, mapped);
 }
 
+bool map_host(uint8_t* va, uint64_t bytes) {
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (va == nullptr || bytes == 0 || !host_prop(prop, g) || bytes % g != 0) return false;
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    const CUmemAccessDesc access[] = {{prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
+                                      {{CU_MEM_LOCATION_TYPE_DEVICE, current_device()}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    CUmemGenericAllocationHandle h = 0;
+    CUresult r = v.create(&h, (size_t) bytes, &prop, 0);
+    if (r == CUDA_SUCCESS) {
+        r = v.map(p, (size_t) bytes, 0, h, 0);
+        v.release(h);   // a successful mapping owns the physical allocation
+        if (r == CUDA_SUCCESS) {
+            r = v.set_access(p, (size_t) bytes, access, 2);
+            if (r == CUDA_SUCCESS) return true;
+            v.unmap(p, (size_t) bytes);
+        }
+    }
+    basalt::log::warn("basalt memory", "backing %llu B of pinned RAM failed: %s (%d)", (unsigned long long) bytes, error_name(r), (int) r);
+    return false;
+}
+
 uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const Fns& v = fns();
     CUdeviceptr va = 0;

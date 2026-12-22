@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host.hpp"
 #include <algorithm>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -253,6 +254,47 @@ void session_release(SessionState& s) {
     s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
     delete s.kv_group;
     s.kv_group = nullptr;
+}
+
+bool session_host_back(SessionState& s, int64_t cells, std::string& err, bool* short_of_ram) {
+    if (short_of_ram != nullptr) *short_of_ram = false;
+    if (s.qsa_states == nullptr) return true;
+    cells = std::min(cells, s.max_cells);
+    uint64_t add = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        if (const KvHost* h = s.qsa_states[s.qsa_ord0 + j].host_grow) add += h->grow_bytes(cells);
+    if (add > 0) {
+        const uint64_t available = platform::available_memory();   // 0: unknown
+        if (available > 0 && available < add + KvHost::kKeepFree) {
+            err = "KV streaming: " + std::to_string(add >> 20) + " MiB of RAM for the conversation's K/V, " +
+                  std::to_string(available >> 20) + " MiB free";
+            if (short_of_ram != nullptr) *short_of_ram = true;
+            return false;
+        }
+    }
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        if (KvHost* h = s.qsa_states[s.qsa_ord0 + j].host_grow; h != nullptr && !h->map(cells)) {
+            err = "KV streaming: no pinned RAM for the conversation's K/V";
+            if (short_of_ram != nullptr) *short_of_ram = true;
+            return false;
+        }
+    return true;
+}
+
+uint64_t session_host_spare(const SessionState& s, int64_t cells) {
+    uint64_t n = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvHost* h = s.qsa_states[s.qsa_ord0 + j].host_grow) n += h->spare_bytes(cells);
+    return n;
+}
+
+bool session_host_trim(SessionState& s, int64_t cells, std::string& err) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvHost* h = s.qsa_states[s.qsa_ord0 + j].host_grow; h != nullptr && !h->unmap(cells)) {
+            err = "KV streaming: the conversation's pinned RAM could not be given back";
+            return false;
+        }
+    return true;
 }
 
 int64_t session_kv_cells(const SessionState& s) {

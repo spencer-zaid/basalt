@@ -550,3 +550,9 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+# Streamed KV range growth, trimming and partial failures with a fake driver.
+add_executable(kv_host_test tests/core/kv_host_test.cpp)
+target_include_directories(kv_host_test PRIVATE include)
+target_link_libraries(kv_host_test PRIVATE ${_gpu_runtime_target})
+basalt_cpu_test(NAME kv_host_test COMMAND kv_host_test)

@@ -52,6 +52,7 @@ class KvDiskBacking;
 
 namespace basalt::core {
 
+class KvHost;   // decode/kv_host.hpp
 class KvArena;
 
 /// Every buffer one GDN layer needs, carved from an arena ONCE.  Sizes are functions of `ModelGeometry`, and
@@ -277,6 +278,7 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    KvHost* host_grow = nullptr;     ///< or the `host` pools' ranges, backed as the sequence grows (qsa_set_kv_host_grow)
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
     int kv_disk_layer = -1;
 };
@@ -303,6 +305,9 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
 /// An explicit `ring_cells` to qsa_state_bytes/init instead takes precedence (-1 forces a fully resident state).
 void qsa_set_kv_resident(int64_t cells);
 int64_t qsa_kv_resident();
+/// While set, a streamed state's K/V takes pinned RAM as its sequence grows and gives it back when it leaves
+/// (session_host_back), instead of the whole context's at start. Falls back to the whole where the driver cannot.
+void qsa_set_kv_host_grow(bool grow);
 /// Disk-backed INT8 KV streaming directory (empty: disabled).
 void qsa_set_kv_disk_dir(const std::string& dir);
 const std::string& qsa_kv_disk_dir();

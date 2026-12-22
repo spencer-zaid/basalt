@@ -321,7 +321,12 @@ int sessions(Context& context) {
                              (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
                              (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
             } else {
-                basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                if (ss.qsa_states[ss.qsa_primary()].host_grow != nullptr)
+                    basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                         "pinned RAM that grows with each conversation, at most %.2f GiB a slot",
+                                 (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4), (long long) o.max_context,
+                                 (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1073741824.0);
+                else basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                      "%.2f GiB of pinned RAM",
                              (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                              (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);

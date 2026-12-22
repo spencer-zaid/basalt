@@ -59,6 +59,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
+    if (!session_host_back(s, pos + 1, err)) return false;
 
     cudaStream_t cs = (cudaStream_t) stream;
     const int64_t k = s.k;

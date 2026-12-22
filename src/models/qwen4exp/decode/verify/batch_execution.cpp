@@ -62,6 +62,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    for (int s = 0; s < S; ++s)
+        if (!session_host_back(*slots_[(size_t) slots[s]], pos0[s] + (lens != nullptr ? lens[s] : 1), err)) return false;
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)

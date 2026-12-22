@@ -43,6 +43,9 @@ bool host_mappable(int dev);
 /// Returns the padded mapping size for free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true);
 void free_host(uint8_t* ptr, uint64_t mapped);
+/// Backs `[va, va + bytes)` of a reserved range with CUDA-pinned system memory of its own, for the CPU and the current GPU.
+/// `unmap_only` on the same range gives it back. False with nothing mapped on failure.
+bool map_host(uint8_t* va, uint64_t bytes);
 /// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
 /// default); null on failure.
 uint8_t* reserve(uint64_t bytes, uint64_t align = 0);

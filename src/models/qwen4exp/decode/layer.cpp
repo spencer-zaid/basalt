@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -60,6 +61,7 @@ namespace {
 // KV streaming: 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
+bool g_kv_host_grow = false;
 std::string g_kv_disk_dir;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
@@ -145,7 +147,8 @@ int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_disk_dir(const std::string& dir) { g_kv_disk_dir = dir; }
 const std::string& qsa_kv_disk_dir() { return g_kv_disk_dir; }
 int64_t qsa_kv_resident_min() { return 20480; }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes + KvHost::total; }
+void qsa_set_kv_host_grow(bool grow) { g_kv_host_grow = grow; }
 
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
                             bool draft, int64_t ring_cells) {
@@ -490,7 +493,25 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host = basalt::kernels::KvHostPools{};
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
-    if (p.mode != 0) {
+    if (p.mode == 1 && g_kv_host_grow && kv_disk == nullptr) {
+        auto* grow = new KvHost();
+        if (grow->open(kv_page_bytes(s, false, st.kv_k8v5, st.kv_q4, st.kv_int8), pages, s.page_size)) {
+            st.host_grow = grow;
+            if (st.kv_k8v5) {
+                st.host.k_q80 = grow->array(0); st.host.v_q51 = grow->array(1);
+            } else if (st.kv_q4) {
+                st.host.k_q4 = grow->array(0); st.host.v_q4 = grow->array(1);
+            } else if (st.kv_int8) {
+                st.host.k_q = (int8_t*) grow->array(0); st.host.v_q = (int8_t*) grow->array(1);
+                st.host.k_scale = (uint16_t*) grow->array(2); st.host.v_scale = (uint16_t*) grow->array(3);
+            } else {
+                st.host.k_pool = (uint16_t*) grow->array(0); st.host.v_pool = (uint16_t*) grow->array(1);
+            }
+        } else {
+            delete grow;   // no host VMM here: the whole context's RAM at start, as below
+        }
+    }
+    if (p.mode != 0 && st.host_grow == nullptr) {
         const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
@@ -584,6 +605,11 @@ void qsa_state_release(QsaState& st) {
     st.kv_arena = nullptr;
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
+    if (st.host_grow != nullptr) {
+        delete st.host_grow;
+        st.host_grow = nullptr;
+        st.host = basalt::kernels::KvHostPools{};
+    }
     if (st.host_pinned != nullptr) {
         cudaFreeHost(st.host_pinned);
         st.host_pinned = nullptr;
