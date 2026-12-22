@@ -123,9 +123,18 @@ void SessionRuntime::stagehand_poll() {
             if (!pending.valid()) policy->preparing.store(0);
         }
     }
-    // Park only after a successful save. Block the idle reader itself so
+    // How much of each slot a sleep must keep. The live conversation is slot 0's.
+    auto measure = [&] {
+        auto& held = core::parking::held;
+        held.assign(std::max<size_t>(bs.size(), 1), 0);
+        for (size_t i = 0; i < bs.size(); ++i)
+            held[i] = bs[i].active || bs[i].partial ? INT64_MAX : bs[i].cached ? (int64_t) bs[i].ids.size() : 0;
+        if (live_ok) held[0] = std::max(held[0], (int64_t) live.size());
+    };
+    // Park only once settled. Block the idle reader itself so
     // HTTP work cannot reach CUDA while the address ranges are unbacked.
     if (op == 8) {
+        measure();
         const bool ok = core::parking::park([&](uint64_t bytes, uint64_t free, uint64_t before, uint64_t setup, uint64_t copy, uint64_t release) {
             c->bytes = bytes;
             // The name is unused after export. Publish only numeric diagnostics.
@@ -151,7 +160,7 @@ void SessionRuntime::stagehand_poll() {
         c->phase.store(ok ? 5 : 6);
         return;
     }
-    if(op!=1 && op!=4 && op!=7) return;
+    if(op!=1 && op!=4 && op!=7 && op!=11) return;
     int prev=active_slot();
     try {
         require(!disk.enabled() && conversations.has_value() && !batch_on());
@@ -207,9 +216,17 @@ void SessionRuntime::stagehand_poll() {
             session().kv_trim(0);
             conversations->import_retained(std::move(s));
         }
+        else if (op == 11) {
+            // Sleep keeps every conversation in this process, so nothing is
+            // exported. Only make sure no slot is still working.
+            for (auto& b : bs) require(!b.active && !b.partial);
+        }
         set_active(prev);
-        if (op == 1 && core::parking::enabled()) c->bytes = 0x5041524b;
-        if (policy && (op == 7 || op == 1)) policy->requested.store(core::parking::requested());
+        if ((op == 1 || op == 11) && core::parking::enabled()) c->bytes = 0x5041524b;
+        // Startup tells the host that this engine knows phase 11.
+        if ((op == 4 || op == 7) && policy) c->bytes = 0x5041524c;
+        measure();
+        if (policy && op != 4) policy->requested.store(core::parking::requested());
         c->phase.store(5);
         if (!policy && op == 7) core::parking::prepare();
     } catch(...) { set_active(prev); c->phase.store(6); }

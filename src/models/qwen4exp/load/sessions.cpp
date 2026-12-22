@@ -293,7 +293,7 @@ int sessions(Context& context) {
     {
         const basalt::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        if (basalt::core::parking::allocate(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             basalt::log::error("basalt generate", "session state allocation failed");
             return 1;
         }
@@ -560,11 +560,11 @@ int sessions(Context& context) {
                 }
                 SlotSession u(new basalt::core::SessionState(), SlotDelete{true, dev, nullptr});
                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
-                if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
+                if ((lazy == nullptr && basalt::core::parking::allocate(&buf, bytes) != cudaSuccess) ||
                     basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
-                    if (lazy == nullptr && buf != nullptr) cudaFree(buf);
+                    if (lazy == nullptr && buf != nullptr) basalt::core::parking::free_device(buf);
                     delete lazy;
                     size_t fb = 0, tb = 0;
                     const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;

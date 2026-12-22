@@ -26,6 +26,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "basalt/core/parking.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -148,7 +149,7 @@ struct SlotDelete {
         basalt::core::session_release(*p);
         delete[] p->qsa_states;
         p->qsa_states = nullptr;
-        if (buf != nullptr) cudaFree(buf);
+        if (buf != nullptr) basalt::core::parking::free_device(buf);
         delete arena;
         delete p;
     }

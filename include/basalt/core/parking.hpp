@@ -92,16 +92,23 @@ inline uint64_t footprint() {
 }
 // Some immutable weights already have a resident source. Re-evaluate the
 // slot table at each barrier, since prompt loans can change the assignment.
+// A source without data marks bytes nobody will read again: they are not
+// copied and come back zeroed.
 struct Source {
     const uint8_t* data;
     uint64_t bytes;
 };
 using Sources = std::map<uintptr_t, Source>;
 inline std::function<void(Sources&)> resident;
+// Runs once every address is backed again, before any request.
+inline std::function<bool()> woken;
+// The tokens each slot still holds. A slot missing here keeps everything.
+inline std::vector<int64_t> held;
 struct Copy {
     uint8_t* device;
     const uint8_t* existing;
     uint64_t bytes;
+    bool dropped = false;
 };
 struct Plan {
     std::vector<Copy> copies;
@@ -129,7 +136,8 @@ struct Plan {
                 const auto from = std::max(at, addr), to = std::min<uintptr_t>(end, addr + src.bytes);
                 if (from >= to) continue;
                 save(from);
-                copies.push_back({reinterpret_cast<uint8_t*>(from), src.data + (from - addr), to - from});
+                copies.push_back({reinterpret_cast<uint8_t*>(from), src.data ? src.data + (from - addr) : nullptr,
+                                  to - from, !src.data});
                 at = to;
             }
             save(end);
@@ -203,7 +211,7 @@ bool park(Wait wait, uint64_t limit = UINT64_MAX) {
     const auto setup = millis();
     uint64_t off = 0;
     for (const auto& c : plan.copies) {
-        if (c.existing) continue;
+        if (c.existing || c.dropped) continue;
         if (cudaMemcpyAsync(host.data + off, c.device, c.bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
             std::_Exit(70);
         off += c.bytes;
@@ -223,12 +231,17 @@ bool park(Wait wait, uint64_t limit = UINT64_MAX) {
         if (!r.backing) std::_Exit(73);
     }
     for (const auto& c : plan.copies) {
+        if (c.dropped) {
+            if (cudaMemsetAsync(c.device, 0, c.bytes, stream) != cudaSuccess) std::_Exit(73);
+            continue;
+        }
         const auto* src = c.existing ? c.existing : host.data + off;
         if (cudaMemcpyAsync(c.device, src, c.bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
             std::_Exit(73);
         if (!c.existing) off += c.bytes;
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess || cudaStreamDestroy(stream) != cudaSuccess) std::_Exit(74);
+    if (woken && !woken()) std::_Exit(74);
     return true;
 }
 }

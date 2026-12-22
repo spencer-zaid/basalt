@@ -389,7 +389,7 @@ int decode(Context& context) {
     cudaFree(d_logits);
     cudaFree(d_emb);
     cudaFree(d_parts);
-    cudaFree(sbuf);
+    basalt::core::parking::free_device(sbuf);
     cudaFree(arena);
     return 0;
 }

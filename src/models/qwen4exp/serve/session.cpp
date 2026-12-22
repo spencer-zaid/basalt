@@ -5,6 +5,8 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include <algorithm>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,35 @@ void sort_small(int* v, int n, Less less) {
 // card: its windows then wait on host or peer expert work, so a row one slot adds delays every slot of the round. With
 // every expert resident, and in a lone slot's rounds, the threshold stays its own.
 constexpr float kPartialResidencyBatchScale = 1.4f;
+
+using Slots = std::vector<const basalt::core::SessionState*>;
+template <class F>
+void each_streamed(const Slots& slots, F f) {
+    for (int b = 0; b < (int) slots.size(); ++b) {
+        const basalt::core::SessionState& s = *slots[(size_t) b];
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            const basalt::core::QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+            if (st.kv_mode == 1 && st.host.present() && st.kv_disk == nullptr) f(b, st);
+        }
+    }
+}
+// What a sleeping streamed slot need not copy: its K/V window, whose cells are all in pinned RAM already, and the
+// index rows past the tokens it holds.
+void drop_streamed(const Slots& slots, core::parking::Sources& sources) {
+    const int64_t idx = basalt::kernels::qsa_real_shapes().idx_block, dim = basalt::kernels::qsa_real_shapes().idx_dim;
+    each_streamed(slots, [&](int b, const basalt::core::QsaState& st) {
+        // qsa_state_init lays the pool arrays of every format out together, the page table right after them
+        const uintptr_t pools[] = {(uintptr_t) st.k_pool, (uintptr_t) st.k_q, (uintptr_t) st.k_q4, (uintptr_t) st.k_q80};
+        const uintptr_t from = *std::max_element(std::begin(pools), std::end(pools)), to = (uintptr_t) st.page_table;
+        if (from != 0 && from < to) sources.emplace(from, core::parking::Source{nullptr, (uint64_t) (to - from)});
+        if ((size_t) b >= core::parking::held.size() || st.idx_pooled_stride != dim || idx <= 0) return;
+        // the rows the tokens reach, the spare one after them and a margin
+        const int64_t row = core::parking::held[(size_t) b] / idx + 32;
+        if (row < st.idx_pooled_rows)
+            sources.emplace((uintptr_t) (st.idx_pooled + row * dim),
+                            core::parking::Source{nullptr, (uint64_t) (st.idx_pooled_rows - row) * (uint64_t) dim * sizeof(float)});
+    });
+}
 }  // namespace
 
 bool Session::experts_all_resident() const {
@@ -38,7 +69,12 @@ bool Session::experts_all_resident() const {
 
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
     if (b == 0 && core::parking::enabled()) {
-        core::parking::resident = [&e](core::parking::Sources& sources) {
+        const auto slots = [&e] {
+            Slots v;
+            for (int i = 0, n = e.bslot_ss.empty() ? 1 : (int) e.bslot_ss[0].size(); i < n; ++i) v.push_back(&e.slot_state(i));
+            return v;
+        };
+        core::parking::resident = [&e, slots](core::parking::Sources& sources) {
             if (!e.stages.empty() || e.peer.valid() || !e.xpeers.empty() ||
                 e.srcp != &e.src || !e.src.complement_ready()) return;
             for (size_t i = 0; i < e.host_res.size(); ++i) {
@@ -51,6 +87,12 @@ Session::Session(Engine& e, int b) : e_(e), b_(b) {
                     sources.emplace(addr, core::parking::Source{data, (uint64_t)bytes});
                 }
             }
+            drop_streamed(slots(), sources);
+        };
+        core::parking::woken = [slots] {
+            // The windows came back empty. The next read fills them from RAM.
+            each_streamed(slots(), [](int, const basalt::core::QsaState& st) { basalt::kernels::kv_stream_reset(st.map, nullptr); });
+            return cudaDeviceSynchronize() == cudaSuccess;
         };
     }
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
@@ -59,7 +101,10 @@ Session::Session(Engine& e, int b) : e_(e), b_(b) {
 }
 
 Session::~Session() {
-    if (b_ == 0 && core::parking::enabled()) core::parking::resident = {};
+    if (b_ == 0 && core::parking::enabled()) {
+        core::parking::resident = {};
+        core::parking::woken = {};
+    }
     if (bias_buffer_ != nullptr) {
         const basalt::core::OnDevice head(e_.hist_dev);
         cudaFree(bias_buffer_);
