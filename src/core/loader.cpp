@@ -545,8 +545,10 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     if (file_bytes < kPageCacheMinBytes) return false;
     platform::HostMemory hm;
     if (!platform::host_available_memory(hm)) return false;
-    if (available_bytes_out != nullptr) *available_bytes_out = hm.available;
-    return page_cache_fits(file_bytes, extra_host_bytes, hm.available, hm.cgroup_limit);
+    // cached file pages take RAM and no commit charge; the host buffers beside them take both
+    const uint64_t ram = hm.physical().available;
+    if (available_bytes_out != nullptr) *available_bytes_out = ram;
+    return extra_host_bytes <= hm.available && page_cache_fits(file_bytes, extra_host_bytes, ram, hm.cgroup_limit);
 }
 
 namespace {
@@ -615,10 +617,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     }
     // Keep the OS page cache active on large loads when free host memory comfortably holds both the file and
     // the host allocations with margin; otherwise use O_DIRECT so large reads never evict active memory.
+    const auto mirror = mirrors(items);
     uint64_t plan_file_bytes = 0, plan_host_bytes = 0;
-    for (const LoadItem& it : items) {
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
         if (it.from == nullptr) {
-            plan_file_bytes += it.bytes;
+            // A mirrored host destination still needs RAM, but its device reads already count the file bytes.
+            if (!it.host || !mirror[i].dst) plan_file_bytes += it.bytes;
             if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
         }
     }
@@ -642,7 +647,6 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
     for (size_t i = 0; i < items.size(); ++i)
         if (items[i].from == nullptr && items[i].dev != nullptr) last_card_item = i;
-    const auto mirror = mirrors(items);
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
